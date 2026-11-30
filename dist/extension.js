@@ -325,6 +325,21 @@ async function buildLabelMap(cli, repoPath) {
   return map;
 }
 
+// src/cli/relations.ts
+function normalizeRelationList(payload) {
+  return {
+    ...payload,
+    relations: payload.relations.map((r) => {
+      const legacy = r;
+      return {
+        ...r,
+        sourceInstanceId: r.sourceInstanceId ?? legacy.sourceId ?? "",
+        targetInstanceId: r.targetInstanceId ?? legacy.targetId ?? ""
+      };
+    })
+  };
+}
+
 // src/tree/SrsTreeDataProvider.ts
 function entityKindToContext(kind) {
   return kind.replace(/-([a-z])/g, (_m, c) => c.toUpperCase());
@@ -399,9 +414,9 @@ var ENTITY_SPECS = {
   // bypassed, and stays uuid8-based on purpose as a degrade-gracefully floor.
   relation: {
     listArgs: ["relation", "list"],
-    extractItems: (p) => p.relations.map((r) => ({
+    extractItems: (p) => normalizeRelationList(p).relations.map((r) => ({
       id: r.relationId,
-      label: `${r.relationType}: ${r.sourceId.slice(0, 8)}\u2192${r.targetId.slice(0, 8)}`
+      label: `${r.relationType}: ${r.sourceInstanceId.slice(0, 8)}\u2192${r.targetInstanceId.slice(0, 8)}`
     })),
     getArgs: (id) => ["relation", "get", id]
   },
@@ -564,13 +579,13 @@ var SrsTreeDataProvider = class {
     try {
       if (kind === "relation") {
         const [payload2, labelMap] = await Promise.all([
-          this.cli.runOk(repoPath, spec.listArgs, { containerId: containerId2 }),
+          this.cli.runOk(repoPath, spec.listArgs, { containerId: containerId2 }).then(normalizeRelationList),
           buildLabelMap(this.cli, repoPath)
         ]);
         return payload2.relations.map((r) => {
-          const s = labelMap.get(r.sourceId);
-          const t = labelMap.get(r.targetId);
-          const label = `${r.relationType}: ${s?.label ?? r.sourceId.slice(0, 8)} \u2192 ${t?.label ?? r.targetId.slice(0, 8)}`;
+          const s = labelMap.get(r.sourceInstanceId);
+          const t = labelMap.get(r.targetInstanceId);
+          const label = `${r.relationType}: ${s?.label ?? r.sourceInstanceId.slice(0, 8)} \u2192 ${t?.label ?? r.targetInstanceId.slice(0, 8)}`;
           return new EntityNode(r.relationId, kind, label, spec.getArgs(r.relationId));
         });
       }
@@ -1075,6 +1090,7 @@ var vscode12 = __toESM(require("vscode"));
 
 // src/tree/NavigatorTreeDataProvider.ts
 var vscode10 = __toESM(require("vscode"));
+var DEFAULT_NAVIGATOR_MODE = "tree";
 var EmptyNode = class extends vscode10.TreeItem {
   constructor(message) {
     super(message, vscode10.TreeItemCollapsibleState.None);
@@ -1135,13 +1151,46 @@ var ContainerRootNode = class extends vscode10.TreeItem {
     this.tooltip = containerId2;
   }
 };
+var TreeLevelNode = class extends EntityNode {
+  constructor(entityId, entityKind, label, description, levelContainerId, outlineChildren, openPath) {
+    super(entityId, entityKind, label, [entityKind === "note" ? "note" : "record", "get", entityId], description);
+    this.levelContainerId = levelContainerId;
+    this.outlineChildren = outlineChildren;
+    this.openPath = openPath;
+    if (levelContainerId || outlineChildren.length > 0) {
+      this.collapsibleState = vscode10.TreeItemCollapsibleState.Collapsed;
+    }
+    if (levelContainerId)
+      this.tooltip = `${entityKind}: ${entityId}
+opens container ${levelContainerId}`;
+  }
+};
+function buildOutline(entries, resolved, anchorId) {
+  const top = [];
+  const stack = [];
+  for (const e of entries) {
+    if (e.instanceId === anchorId)
+      continue;
+    const depth = e.depth ?? 0;
+    const member = resolved.get(e.instanceId) ?? { instanceId: e.instanceId, tier: 2, displayLabel: e.instanceId.slice(0, 8), isVisibleByDefault: true };
+    const entry = { member, children: [] };
+    while (stack.length > 0 && stack[stack.length - 1].depth >= depth)
+      stack.pop();
+    if (stack.length > 0)
+      stack[stack.length - 1].entry.children.push(entry);
+    else
+      top.push(entry);
+    stack.push({ depth, entry });
+  }
+  return top;
+}
 var NavigatorTreeDataProvider = class {
   constructor(cli, repoProvider) {
     this.cli = cli;
     this.repoProvider = repoProvider;
     this._onDidChangeTreeData = new vscode10.EventEmitter();
     this.onDidChangeTreeData = this._onDidChangeTreeData.event;
-    this._mode = "relations";
+    this._mode = DEFAULT_NAVIGATOR_MODE;
     this._disposables = [];
     this._disposables.push(
       repoProvider.onDidChangeActive(() => this.refresh())
@@ -1168,6 +1217,9 @@ var NavigatorTreeDataProvider = class {
       return [new EmptyNode("No active SRS repository")];
     if (!element) {
       return this._getRoots(repo.rootPath);
+    }
+    if (element instanceof TreeLevelNode) {
+      return this._getTreeChildren(element, repo.rootPath);
     }
     if (element instanceof RelationRootNode) {
       return this._getRelationGroups(element.entityId, repo.rootPath);
@@ -1198,6 +1250,8 @@ var NavigatorTreeDataProvider = class {
   // ---- Root loaders ----
   async _getRoots(repoPath) {
     switch (this._mode) {
+      case "tree":
+        return this._getTreeRoots(repoPath);
       case "relations":
         return this._getRelationRoots(repoPath);
       case "compositions":
@@ -1206,11 +1260,59 @@ var NavigatorTreeDataProvider = class {
         return this._getContainerRoots(repoPath);
     }
   }
+  /** Tree mode roots: the root's identity, then its sections (srs repo navigation). */
+  async _getTreeRoots(repoPath) {
+    try {
+      const { navigation } = await this.cli.runOk(repoPath, [
+        "repo",
+        "navigation",
+        "--depth",
+        "0"
+      ]);
+      const path7 = /* @__PURE__ */ new Set([navigation.rootContainerId]);
+      const nodes = [];
+      if (navigation.identity)
+        nodes.push(navNode(navigation.identity, path7));
+      for (const s of navigation.sections)
+        nodes.push(navNode(s, path7));
+      if (nodes.length === 0)
+        return [new EmptyNode("This repository's root holds nothing yet")];
+      return nodes;
+    } catch {
+      return [new EmptyNode("Failed to load the repository's navigation")];
+    }
+  }
+  /** A level's own arrangement, then whatever is nested beneath the node in its parent's outline. */
+  async _getTreeChildren(node, repoPath) {
+    const nodes = [];
+    let path7 = node.openPath;
+    if (node.levelContainerId) {
+      const cid = node.levelContainerId;
+      path7 = /* @__PURE__ */ new Set([...node.openPath, cid]);
+      try {
+        const [list, view] = await Promise.all([
+          this.cli.runOk(repoPath, ["container", "members", "list", cid]),
+          this.cli.runOk(repoPath, ["container", "resolve-view", cid])
+        ]);
+        const resolved = new Map(view.containerView.members.map((m) => [m.instanceId, m]));
+        const anchor = view.containerView.root?.instanceId ?? node.entityId;
+        for (const e of buildOutline(list.members, resolved, anchor))
+          nodes.push(outlineNode(e, path7));
+      } catch {
+        nodes.push(new EmptyNode("Failed to load this level"));
+      }
+    }
+    for (const e of node.outlineChildren)
+      nodes.push(outlineNode(e, path7));
+    if (nodes.length === 0)
+      return [new EmptyNode("Nothing filed here yet")];
+    return nodes;
+  }
   async _getRelationRoots(repoPath) {
     const [relations, labelMap] = await this._ensureRelationData(repoPath);
     if (relations.length === 0)
       return [new EmptyNode("No relations in this repository")];
-    const rootIds = new Set(relations.map((r) => r.sourceId));
+    const rootIds = new Set(relations.map((r) => r.sourceInstanceId));
     return Array.from(rootIds).map((id) => {
       const info = labelMap.get(id);
       return new RelationRootNode(
@@ -1263,16 +1365,16 @@ var NavigatorTreeDataProvider = class {
     const outgoing = /* @__PURE__ */ new Map();
     const incoming = /* @__PURE__ */ new Map();
     for (const r of relations) {
-      if (r.sourceId === entityId) {
-        const info = labelMap.get(r.targetId);
-        const entry = { id: r.targetId, kind: info?.kind ?? "record", label: info?.label ?? r.targetId.slice(0, 8) };
+      if (r.sourceInstanceId === entityId) {
+        const info = labelMap.get(r.targetInstanceId);
+        const entry = { id: r.targetInstanceId, kind: info?.kind ?? "record", label: info?.label ?? r.targetInstanceId.slice(0, 8) };
         const list = outgoing.get(r.relationType) ?? [];
         list.push(entry);
         outgoing.set(r.relationType, list);
       }
-      if (r.targetId === entityId) {
-        const info = labelMap.get(r.sourceId);
-        const entry = { id: r.sourceId, kind: info?.kind ?? "record", label: info?.label ?? r.sourceId.slice(0, 8) };
+      if (r.targetInstanceId === entityId) {
+        const info = labelMap.get(r.sourceInstanceId);
+        const entry = { id: r.sourceInstanceId, kind: info?.kind ?? "record", label: info?.label ?? r.sourceInstanceId.slice(0, 8) };
         const list = incoming.get(r.relationType) ?? [];
         list.push(entry);
         incoming.set(r.relationType, list);
@@ -1353,7 +1455,9 @@ var NavigatorTreeDataProvider = class {
   // ---- Shared data helpers ----
   async _ensureRelationData(repoPath) {
     if (!this._relations) {
-      const payload = await this.cli.runOk(repoPath, ["relation", "list"]);
+      const payload = normalizeRelationList(
+        await this.cli.runOk(repoPath, ["relation", "list"])
+      );
       this._relations = payload.relations;
     }
     const labelMap = await this._ensureLabelMap(repoPath);
@@ -1370,6 +1474,17 @@ var NavigatorTreeDataProvider = class {
     this._disposables.forEach((d) => d.dispose());
   }
 };
+function navNode(n, path7) {
+  const level = n.sectionContainerId && !path7.has(n.sectionContainerId) ? n.sectionContainerId : void 0;
+  const kind = n.typeName ? "record" : "note";
+  return new TreeLevelNode(n.instanceId, kind, n.displayLabel, n.typeName || void 0, level, [], path7);
+}
+function outlineNode(e, path7) {
+  const m = e.member;
+  const level = m.sectionContainerId && !path7.has(m.sectionContainerId) ? m.sectionContainerId : void 0;
+  const kind = m.tier === 0 ? "note" : "record";
+  return new TreeLevelNode(m.instanceId, kind, m.displayLabel, m.record?.typeName, level, e.children, path7);
+}
 
 // src/preview/PreviewPanel.ts
 var vscode11 = __toESM(require("vscode"));
@@ -1781,7 +1896,7 @@ async function previewRecord(context, cli, repoPath, id, column) {
   let relatedItems = [];
   const [typeResult, relResult, labelMap] = await Promise.allSettled([
     resolveTypeFields(cli, repoPath, record.typeId, record.typeVersion),
-    cli.runOk(repoPath, ["relation", "list"]),
+    cli.runOk(repoPath, ["relation", "list"]).then(normalizeRelationList),
     buildLabelMap(cli, repoPath)
   ]);
   if (typeResult.status === "fulfilled") {
@@ -1791,24 +1906,24 @@ async function previewRecord(context, cli, repoPath, id, column) {
   if (relResult.status === "fulfilled") {
     const peerLabelMap = labelMap.status === "fulfilled" ? labelMap.value : /* @__PURE__ */ new Map();
     for (const rel of relResult.value.relations) {
-      if (rel.sourceId === id) {
-        const peer = peerLabelMap.get(rel.targetId);
+      if (rel.sourceInstanceId === id) {
+        const peer = peerLabelMap.get(rel.targetInstanceId);
         relatedItems.push({
           relationId: rel.relationId,
           relationType: rel.relationType,
           direction: "outgoing",
-          peerId: rel.targetId,
-          peerLabel: peer?.label ?? rel.targetId.slice(0, 8),
+          peerId: rel.targetInstanceId,
+          peerLabel: peer?.label ?? rel.targetInstanceId.slice(0, 8),
           peerKind: peer?.kind ?? "note"
         });
-      } else if (rel.targetId === id) {
-        const peer = peerLabelMap.get(rel.sourceId);
+      } else if (rel.targetInstanceId === id) {
+        const peer = peerLabelMap.get(rel.sourceInstanceId);
         relatedItems.push({
           relationId: rel.relationId,
           relationType: rel.relationType,
           direction: "incoming",
-          peerId: rel.sourceId,
-          peerLabel: peer?.label ?? rel.sourceId.slice(0, 8),
+          peerId: rel.sourceInstanceId,
+          peerLabel: peer?.label ?? rel.sourceInstanceId.slice(0, 8),
           peerKind: peer?.kind ?? "note"
         });
       }
@@ -3698,18 +3813,18 @@ var GraphPanel = class _GraphPanel {
     this._panel.webview.html = loadingHtml();
     try {
       const [relPayload, entityLabelMap] = await Promise.all([
-        cli.runOk(repoPath, ["relation", "list"]),
+        cli.runOk(repoPath, ["relation", "list"]).then(normalizeRelationList),
         buildLabelMap(cli, repoPath)
       ]);
       const nodeIds = /* @__PURE__ */ new Set();
       const edges = [];
       for (const r of relPayload.relations) {
-        nodeIds.add(r.sourceId);
-        nodeIds.add(r.targetId);
+        nodeIds.add(r.sourceInstanceId);
+        nodeIds.add(r.targetInstanceId);
         edges.push({
           id: r.relationId,
-          source: r.sourceId,
-          target: r.targetId,
+          source: r.sourceInstanceId,
+          target: r.targetInstanceId,
           label: r.relationType
         });
       }
@@ -4478,6 +4593,10 @@ var PANEL_CSS = `<style>
 var vscode21 = __toESM(require("vscode"));
 function registerNavigatorCommands(context, navigator) {
   context.subscriptions.push(
+    vscode21.commands.registerCommand(
+      "srs.navigatorTree",
+      () => setMode(navigator, "tree")
+    ),
     vscode21.commands.registerCommand(
       "srs.navigatorRelations",
       () => setMode(navigator, "relations")
@@ -5730,7 +5849,7 @@ async function activate(context) {
     showCollapseAll: true
   });
   context.subscriptions.push(navigatorView);
-  vscode27.commands.executeCommand("setContext", "srs.navigatorMode", "relations");
+  vscode27.commands.executeCommand("setContext", "srs.navigatorMode", navigatorProvider.mode);
   repoProvider.onDidChangeActive((repo) => {
     treeView.title = repo ? `SRS: ${repo.title}` : "SRS Repository";
     compositionsView.title = repo ? `Compositions: ${repo.title}` : "SRS Compositions";

@@ -10,12 +10,18 @@ import type {
   ContainerListPayload,
   CompositionListPayload,
   ContainerResolveViewPayload,
+  ContainerResolvedMember,
+  ContainerMembersListPayload,
+  RepoNavigationPayload,
   EntityKind,
 } from "../cli/types";
 
 // ---- Mode ----
 
-export type NavigatorMode = "relations" | "compositions" | "containers";
+export type NavigatorMode = "tree" | "relations" | "compositions" | "containers";
+
+/** The mode the Navigator opens in: the repository's own tree (srs-vscode#172). */
+export const DEFAULT_NAVIGATOR_MODE: NavigatorMode = "tree";
 
 // ---- Node types ----
 
@@ -131,8 +137,66 @@ export class ContainerRootNode extends vscode.TreeItem {
   }
 }
 
+/**
+ * A node of the repository's arranged tree (Tree mode, srs-vscode#172). It opens its
+ * record or note like any entity node; it expands into the level it anchors (its own
+ * container), and into the entries nested beneath it in its parent's outline.
+ */
+export class TreeLevelNode extends EntityNode {
+  constructor(
+    entityId: string,
+    entityKind: EntityKind,
+    label: string,
+    description: string | undefined,
+    /** The container this node opens into, if it anchors one not already open above it. */
+    public readonly levelContainerId: string | undefined,
+    /** Entries nested beneath this one in the parent level's arrangement. */
+    public readonly outlineChildren: OutlineEntry[],
+    /** Containers open on the path from the root, so a level never opens inside itself. */
+    public readonly openPath: ReadonlySet<string>,
+  ) {
+    super(entityId, entityKind, label, [entityKind === "note" ? "note" : "record", "get", entityId], description);
+    if (levelContainerId || outlineChildren.length > 0) {
+      this.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
+    }
+    if (levelContainerId) this.tooltip = `${entityKind}: ${entityId}\nopens container ${levelContainerId}`;
+  }
+}
+
+/** One entry of a level's arrangement, with the entries nested beneath it. */
+export interface OutlineEntry {
+  member: ContainerResolvedMember;
+  children: OutlineEntry[];
+}
+
+/**
+ * Nest a container's arrangement by depth (RFC-043: an entry's parent is the nearest
+ * preceding entry with a smaller depth), leaving out the level's own anchor.
+ */
+export function buildOutline(
+  entries: Array<{ instanceId: string; depth?: number }>,
+  resolved: Map<string, ContainerResolvedMember>,
+  anchorId: string | undefined,
+): OutlineEntry[] {
+  const top: OutlineEntry[] = [];
+  const stack: Array<{ depth: number; entry: OutlineEntry }> = [];
+  for (const e of entries) {
+    if (e.instanceId === anchorId) continue;
+    const depth = e.depth ?? 0;
+    const member = resolved.get(e.instanceId) ??
+      { instanceId: e.instanceId, tier: 2, displayLabel: e.instanceId.slice(0, 8), isVisibleByDefault: true };
+    const entry: OutlineEntry = { member, children: [] };
+    while (stack.length > 0 && stack[stack.length - 1].depth >= depth) stack.pop();
+    if (stack.length > 0) stack[stack.length - 1].entry.children.push(entry);
+    else top.push(entry);
+    stack.push({ depth, entry });
+  }
+  return top;
+}
+
 export type NavigatorNode =
   | EmptyNode
+  | TreeLevelNode
   | EntityNode
   | RelationTypeGroupNode
   | RelationRootNode
@@ -148,7 +212,7 @@ export class NavigatorTreeDataProvider
   private readonly _onDidChangeTreeData = new vscode.EventEmitter<NavigatorNode | undefined | void>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
-  private _mode: NavigatorMode = "relations";
+  private _mode: NavigatorMode = DEFAULT_NAVIGATOR_MODE;
 
   // Cached per-refresh data (cleared on refresh)
   private _relations: RelationListPayload["relations"] | undefined;
@@ -190,6 +254,10 @@ export class NavigatorTreeDataProvider
       return this._getRoots(repo.rootPath);
     }
 
+    if (element instanceof TreeLevelNode) {
+      return this._getTreeChildren(element, repo.rootPath);
+    }
+
     if (element instanceof RelationRootNode) {
       return this._getRelationGroups(element.entityId, repo.rootPath);
     }
@@ -226,10 +294,54 @@ export class NavigatorTreeDataProvider
 
   private async _getRoots(repoPath: string): Promise<NavigatorNode[]> {
     switch (this._mode) {
+      case "tree":         return this._getTreeRoots(repoPath);
       case "relations":    return this._getRelationRoots(repoPath);
       case "compositions": return this._getCompositionRoots(repoPath);
       case "containers":   return this._getContainerRoots(repoPath);
     }
+  }
+
+  /** Tree mode roots: the root's identity, then its sections (srs repo navigation). */
+  private async _getTreeRoots(repoPath: string): Promise<NavigatorNode[]> {
+    try {
+      const { navigation } = await this.cli.runOk<RepoNavigationPayload>(repoPath, [
+        "repo", "navigation", "--depth", "0",
+      ]);
+      const path = new Set<string>([navigation.rootContainerId]);
+      const nodes: NavigatorNode[] = [];
+      if (navigation.identity) nodes.push(navNode(navigation.identity, path));
+      for (const s of navigation.sections) nodes.push(navNode(s, path));
+      if (nodes.length === 0) return [new EmptyNode("This repository's root holds nothing yet")];
+      return nodes;
+    } catch {
+      return [new EmptyNode("Failed to load the repository's navigation")];
+    }
+  }
+
+  /** A level's own arrangement, then whatever is nested beneath the node in its parent's outline. */
+  private async _getTreeChildren(node: TreeLevelNode, repoPath: string): Promise<NavigatorNode[]> {
+    const nodes: NavigatorNode[] = [];
+    let path = node.openPath;
+    if (node.levelContainerId) {
+      const cid = node.levelContainerId;
+      path = new Set([...node.openPath, cid]);
+      try {
+        const [list, view] = await Promise.all([
+          this.cli.runOk<ContainerMembersListPayload>(repoPath, ["container", "members", "list", cid]),
+          this.cli.runOk<ContainerResolveViewPayload>(repoPath, ["container", "resolve-view", cid]),
+        ]);
+        // resolve-view also folds in child levels' members; it is used only for labels
+        // and which members open levels of their own. The shape comes from members list.
+        const resolved = new Map(view.containerView.members.map((m) => [m.instanceId, m] as const));
+        const anchor = view.containerView.root?.instanceId ?? node.entityId;
+        for (const e of buildOutline(list.members, resolved, anchor)) nodes.push(outlineNode(e, path));
+      } catch {
+        nodes.push(new EmptyNode("Failed to load this level"));
+      }
+    }
+    for (const e of node.outlineChildren) nodes.push(outlineNode(e, path));
+    if (nodes.length === 0) return [new EmptyNode("Nothing filed here yet")];
+    return nodes;
   }
 
   private async _getRelationRoots(repoPath: string): Promise<NavigatorNode[]> {
@@ -432,4 +544,20 @@ export class NavigatorTreeDataProvider
     this._onDidChangeTreeData.dispose();
     this._disposables.forEach((d) => d.dispose());
   }
+}
+
+// ---- Tree mode node builders ----
+
+function navNode(n: { instanceId: string; displayLabel: string; typeName?: string; sectionContainerId?: string }, path: ReadonlySet<string>): TreeLevelNode {
+  const level = n.sectionContainerId && !path.has(n.sectionContainerId) ? n.sectionContainerId : undefined;
+  // A navigation node with no type is a note.
+  const kind: EntityKind = n.typeName ? "record" : "note";
+  return new TreeLevelNode(n.instanceId, kind, n.displayLabel, n.typeName || undefined, level, [], path);
+}
+
+function outlineNode(e: OutlineEntry, path: ReadonlySet<string>): TreeLevelNode {
+  const m = e.member;
+  const level = m.sectionContainerId && !path.has(m.sectionContainerId) ? m.sectionContainerId : undefined;
+  const kind: EntityKind = m.tier === 0 ? "note" : "record";
+  return new TreeLevelNode(m.instanceId, kind, m.displayLabel, m.record?.typeName, level, e.children, path);
 }

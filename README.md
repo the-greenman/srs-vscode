@@ -31,7 +31,7 @@ The extension activates when a workspace contains a `.srs/` directory, a `manife
 Contributes commands (all under the `srs.*` namespace) and **explorer tree views** (gated on an active SRS repository):
 
 - **Repository**: select / refresh / validate the active repository; open a repository map.
-- **Trees**: an `SRS Repository` tree, an `SRS Navigator` tree (relations, compositions, containers) and an `SRS Compositions` tree, with toolbar actions.
+- **Trees**: an `SRS Repository` tree, an `SRS Navigator` tree and an `SRS Compositions` tree, with toolbar actions. The Navigator opens in **Tree** mode: the repository as its author arranged it, from the root's sections down, where a member that anchors a container opens into that level and entries nest by their outline depth (`repo navigation`, `container members list`, `container resolve-view`). Its other modes are relations, compositions and containers.
 - **Entities**: create notes, records, and relations; edit and delete entities; manage relation types; author views, compositions, and themes; open an entity's raw JSON or a rendered preview / composition.
 - **Containers**: set / clear the active container (persisted per workspace) and create containers; list/create/delete operations can be scoped to the active container.
 - **Archives and attachments**: open, save, and export a `.srs` archive; add, list, and export attachments.

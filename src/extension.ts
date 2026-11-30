@@ -78,7 +78,7 @@ export async function activate(
   context.subscriptions.push(navigatorView);
 
   // Initialise context key for mode-sensitive toolbar buttons
-  vscode.commands.executeCommand("setContext", "srs.navigatorMode", "relations");
+  vscode.commands.executeCommand("setContext", "srs.navigatorMode", navigatorProvider.mode);
 
   // Keep tree view title in sync with active repository name; clear stale diagnostics on change
   repoProvider.onDidChangeActive((repo) => {
