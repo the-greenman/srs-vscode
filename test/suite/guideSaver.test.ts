@@ -8,9 +8,12 @@ import { GuideDoc } from "../../src/webview/guides/guideTypes";
 
 class FakeCli {
   updates: string[] = [];
+  sent: Record<string, { fieldValuesMode?: string; fieldValues: Record<string, unknown> }> = {};
+  gets = 0;
   constructor(private readonly failingInstanceId?: string) {}
-  async runOk<T>(_repoPath: string, args: string[]): Promise<T> {
+  async runOk<T>(_repoPath: string, args: string[], opts?: { stdin?: string }): Promise<T> {
     if (args[0] === "record" && args[1] === "get") {
+      this.gets++;
       return { record: { fieldValues: {} } } as T;
     }
     if (args[0] === "record" && args[1] === "update") {
@@ -19,6 +22,7 @@ class FakeCli {
         throw new Error(`validation failed for ${instanceId}`);
       }
       this.updates.push(instanceId);
+      this.sent[instanceId] = JSON.parse(opts?.stdin ?? "{}");
       return {} as T;
     }
     throw new Error(`unexpected CLI call: ${args.join(" ")}`);
@@ -64,5 +68,15 @@ describe("saveGuide", () => {
     // have completed — this is the "already-persisted" state the error must reflect,
     // not silently claim nothing happened.
     assert.deepStrictEqual(cli.updates.sort(), ["guide-1", "sec-1", "sec-3"]);
+  });
+
+  it("sends only the edited fields in merge mode, with null for a cleared field, and never reads the record first", async () => {
+    const cli = new FakeCli();
+    const guide = makeGuide();
+    guide.sections = [{ instanceId: "sec-1", typeId: "type-text", typeVersion: 1, type: "text", heading: "H1", slug: "s1", body: "" }];
+    await saveGuide(cli as never, "/repo", guide);
+    assert.strictEqual(cli.gets, 0, "merge mode needs no client-side read");
+    assert.strictEqual(cli.sent["sec-1"].fieldValuesMode, "merge");
+    assert.deepStrictEqual(cli.sent["sec-1"].fieldValues, { heading: "H1", slug: "s1", body: null, callout: null });
   });
 });
