@@ -5,6 +5,7 @@ import { SrsTreeDataProvider, EntityNode } from "../tree/SrsTreeDataProvider";
 import { EntityEditorPanel } from "../webview/EntityEditorPanel";
 import { formWrapHtml, buildNoteForm, buildRecordForm } from "../webview/forms";
 import { esc } from "../preview/PreviewPanel";
+import { buildFieldPatch } from "../cli/fieldPatch";
 import { resolveTypeFields } from "../cli/typeFields";
 import type {
   RelationTypeListPayload,
@@ -276,29 +277,15 @@ async function editRecord(
       if (proceed !== "Overwrite") return;
     }
 
-    // `record update` is a full replace (RFC-039 R9), and the form only renders
-    // fields `type schema` actually projected — a field skipped there (e.g. an
-    // unresolvable fieldId assignment, which the CLI reports as a non-fatal
-    // diagnostic rather than a failure) is invisible to the form and would
-    // otherwise be silently deleted on save. Carry over anything the form never
-    // had a chance to show; every field it DID show is taken as-is from the form,
-    // including a field the user deliberately cleared.
-    //
-    // Known limitation, one level deep only: this preserves top-level *keys* the
-    // schema doesn't project, not undeclared sub-keys inside a composite/list-
-    // composite field the schema DOES project (that field's whole value comes from
-    // the form, rebuilt only from its declared children). Closing that gap
-    // generally means a real patch-update capability server-side (record update
-    // already has None-preserves-existing semantics for tags/fieldMeta on this same
-    // input struct — fieldValues doesn't); this client-side preserve is a stopgap
-    // for the common case, not a substitute for that.
-    const preserved: FieldValues = {};
-    for (const [name, value] of Object.entries(refetch.record.fieldValues)) {
-      if (!projectedNames.has(name)) preserved[name] = value;
-    }
-
+    // Send a patch, not the whole record: `fieldValuesMode: "merge"` keeps every field
+    // (and every sub-key of a composite) the patch does not name, so whatever the form
+    // never showed (e.g. a field `type schema` skipped, or an undeclared sub-key) is
+    // preserved by the CLI itself. A field the user cleared goes as `null`.
     await cli.runOk<unknown>(repoPath, ["record", "update", id], {
-      stdin: JSON.stringify({ fieldValues: { ...preserved, ...d.fieldValues } }),
+      stdin: JSON.stringify({
+        fieldValuesMode: "merge",
+        fieldValues: buildFieldPatch(fieldData, d.fieldValues, record.fieldValues),
+      }),
     });
 
     treeProvider.refresh();

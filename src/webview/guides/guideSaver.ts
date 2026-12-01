@@ -1,9 +1,10 @@
 import { CliClient } from "../../cli/CliClient";
-import { GuideDoc, GuideTableBlock, RawRecordPayload, SectionDoc } from "./guideTypes";
+import { GuideDoc, GuideTableBlock, SectionDoc } from "./guideTypes";
 
+// The patch sent to `record update` in merge mode (RFC 7386): a field left out of it is
+// kept by the CLI, and `null` clears one.
 function set(target: Record<string, unknown>, name: string, value: string | undefined): void {
-  if (value !== undefined && value !== "") target[name] = value;
-  else delete target[name];
+  target[name] = value !== undefined && value !== "" ? value : null;
 }
 
 function tableBlockToFieldValues(t: GuideTableBlock): Record<string, unknown> {
@@ -42,34 +43,22 @@ function applySectionFields(fieldValues: Record<string, unknown>, section: Secti
   }
 }
 
-// `record update` is a full replace (RFC-039 R9: key absence = unset), and this editor
-// models only a subset of each Type's fields (e.g. a table section's `intro`/`note`/
-// `theme`/`page`). Fetch the current fieldValues and merge the edited fields on top so
-// every field this editor doesn't know about survives the save untouched.
-async function mergedFieldValues(
-  cli: CliClient,
-  repoPath: string,
-  instanceId: string,
-  apply: (fieldValues: Record<string, unknown>) => void,
-): Promise<Record<string, unknown>> {
-  const current = await cli.runOk<RawRecordPayload>(repoPath, ["record", "get", instanceId]);
-  const fieldValues = { ...current.record.fieldValues };
-  apply(fieldValues);
-  return fieldValues;
-}
-
 // Each record (the guide + every section) is independent — no shared state, no
 // ordering requirement between them — so all saves run concurrently rather than
-// paying N sequential fetch+update round-trips.
+// paying N sequential update round-trips.
 async function saveOne(
   cli: CliClient,
   repoPath: string,
   instanceId: string,
   apply: (fieldValues: Record<string, unknown>) => void,
 ): Promise<void> {
-  const fieldValues = await mergedFieldValues(cli, repoPath, instanceId, apply);
+  // This editor models only a subset of each Type's fields, so it sends just the ones it
+  // edited with `fieldValuesMode: "merge"`: every field it does not know about survives
+  // the save, and the CLI applies the patch to the stored record itself.
+  const fieldValues: Record<string, unknown> = {};
+  apply(fieldValues);
   await cli.runOk<unknown>(repoPath, ["record", "update", instanceId], {
-    stdin: JSON.stringify({ fieldValues }),
+    stdin: JSON.stringify({ fieldValuesMode: "merge", fieldValues }),
   });
 }
 
