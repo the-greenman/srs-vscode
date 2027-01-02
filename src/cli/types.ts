@@ -329,6 +329,8 @@ export interface ContainerResolvedMember {
   tier: number;
   displayLabel: string;
   isVisibleByDefault: boolean;
+  /** The container this member anchors, when it opens a level of its own. */
+  sectionContainerId?: string;
   record?: {
     typeId: string;
     typeVersion: number;
@@ -439,4 +441,31 @@ export interface NeighbourEdge {
 }
 export interface NeighboursPayload {
   result: { instanceId: string; total: number; neighbours: NeighbourEdge[]; diagnostics: string[]; diagnosticsStructured: DiagnosticEntry[] };
+}
+
+// container members list <id>  → payload: the arrangement (RFC-043), in order.
+// An entry's parent is the nearest preceding entry with a smaller depth; depth is
+// omitted for 0.
+export interface ContainerMembersListPayload {
+  containerId: string;
+  members: Array<{ instanceId: string; depth?: number }>;
+}
+
+// repo navigation [--depth N]  → payload.navigation: the root's identity and its
+// sections, each a member of the root that anchors a container of its own.
+export interface RepoNavigationNode {
+  instanceId: string;
+  typeNamespace?: string;
+  typeName?: string;
+  displayLabel: string;
+  sectionContainerId?: string;
+  children?: RepoNavigationNode[];
+}
+
+export interface RepoNavigationPayload {
+  navigation: {
+    rootContainerId: string;
+    identity?: RepoNavigationNode;
+    sections: RepoNavigationNode[];
+  };
 }

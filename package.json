@@ -133,6 +133,11 @@
         "icon": "$(type-hierarchy)"
       },
       {
+        "command": "srs.navigatorTree",
+        "title": "SRS Navigator: Tree",
+        "icon": "$(list-tree)"
+      },
+      {
         "command": "srs.navigatorRelations",
         "title": "SRS Navigator: Relations",
         "icon": "$(references)"
@@ -250,19 +255,24 @@
           "group": "navigation@0"
         },
         {
-          "command": "srs.navigatorRelations",
+          "command": "srs.navigatorTree",
           "when": "view == srsNavigatorTree",
           "group": "navigation@1"
         },
         {
-          "command": "srs.navigatorCompositions",
+          "command": "srs.navigatorRelations",
           "when": "view == srsNavigatorTree",
           "group": "navigation@2"
         },
         {
-          "command": "srs.navigatorContainers",
+          "command": "srs.navigatorCompositions",
           "when": "view == srsNavigatorTree",
           "group": "navigation@3"
+        },
+        {
+          "command": "srs.navigatorContainers",
+          "when": "view == srsNavigatorTree",
+          "group": "navigation@4"
         }
       ],
       "view/item/context": [

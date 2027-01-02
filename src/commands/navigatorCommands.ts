@@ -7,6 +7,9 @@ export function registerNavigatorCommands(
   navigator: NavigatorTreeDataProvider,
 ): void {
   context.subscriptions.push(
+    vscode.commands.registerCommand("srs.navigatorTree", () =>
+      setMode(navigator, "tree"),
+    ),
     vscode.commands.registerCommand("srs.navigatorRelations", () =>
       setMode(navigator, "relations"),
     ),
