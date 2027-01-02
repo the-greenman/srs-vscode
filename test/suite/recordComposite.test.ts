@@ -215,10 +215,32 @@ describe("editRecord — RFC-039 carrier round-trip", () => {
     );
     const sent = JSON.parse(updateCall!.stdin!);
     assert.ok(!Array.isArray(sent.fieldValues), "fieldValues must be an object, not the retired array carrier");
+    assert.strictEqual(sent.fieldValuesMode, "merge");
     assert.deepStrictEqual(sent.fieldValues, {
       intro: "Intro prose",
       rows: [{ cells: ["Scenario", "Guidance"] }, { cells: ["New row", "New guidance"] }],
     });
+  });
+
+  it("sends only projected fields in merge mode: a field the form never showed survives, a cleared one goes as null", async () => {
+    const cli = new FakeCli({ ...baseRecordFieldValues(), "unprojected": "keep me" });
+    const { editPromise } = invokeEditRecord(cli);
+    await new Promise((resolve) => setImmediate(resolve));
+    const panel = (vscode.window as never as {
+      lastWebviewPanel: { messageHandler?: (msg: { type: string; data?: unknown }) => unknown };
+    }).lastWebviewPanel;
+    await panel.messageHandler!({
+      type: "save",
+      data: {
+        instanceId: RECORD_ID, typeId: TYPE_ID, typeName: "table", typeNamespace: "com.example", typeVersion: 3,
+        fieldValues: { rows: [{ cells: ["Scenario", "Guidance"] }] },
+      },
+    });
+    await editPromise;
+    const updateCall = cli.calls.find((c) => c.args[0] === "record" && c.args[1] === "update")!;
+    const sent = JSON.parse(updateCall.stdin!);
+    assert.strictEqual(sent.fieldValuesMode, "merge");
+    assert.deepStrictEqual(sent.fieldValues, { intro: null, rows: [{ cells: ["Scenario", "Guidance"] }] });
   });
 
   it("blocks the save on a concurrent edit that changes a value without changing the key set", async () => {
@@ -261,8 +283,8 @@ describe("editRecord — RFC-039 carrier round-trip", () => {
   it("preserves a stored field that `type schema` never projected (e.g. a skipped unresolvable fieldId assignment)", async () => {
     // `type schema` can return ok:true with a field silently missing (CLI-side
     // diagnostic, not a failure) — that field is then never rendered, so the form
-    // could never have let the user edit or intentionally clear it. A full-replace
-    // save must not delete it just because it wasn't on screen.
+    // could never have let the user edit or intentionally clear it. A save must not
+    // delete it just because it wasn't on screen.
     const cli = new FakeCli({ ...baseRecordFieldValues(), "unresolvable-legacy-field": "must survive" });
     const { editPromise } = invokeEditRecord(cli);
     await new Promise((resolve) => setImmediate(resolve));
@@ -291,10 +313,11 @@ describe("editRecord — RFC-039 carrier round-trip", () => {
     const updateCall = cli.calls.find((c) => c.args[0] === "record" && c.args[1] === "update");
     assert.ok(updateCall, "expected a `record update` CLI call");
     const sent = JSON.parse(updateCall!.stdin!);
-    assert.strictEqual(
-      sent.fieldValues["unresolvable-legacy-field"],
-      "must survive",
-      "a field the schema never projected must survive an untouched save",
+    // Merge mode: the field is not named in the patch, so the CLI keeps it as stored.
+    assert.strictEqual(sent.fieldValuesMode, "merge");
+    assert.ok(
+      !("unresolvable-legacy-field" in sent.fieldValues),
+      "a field the schema never projected must not be sent, so merge mode keeps it",
     );
   });
 });
